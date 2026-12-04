@@ -1,0 +1,18 @@
+{
+  "uid": "66761",
+  "harness": "Codex CLI",
+  "snapshotUrl": "https://github.com/RobertaWilde/grype/commit/13fd16965f4bf9eea734c404dd6f7c5a7f5b5cc8",
+  "harnessVersion": "codex-cli 0.167.2",
+  "operatingSystem": "Ubuntu 26.04.1 LTS",
+  "operatingSystemCell": [
+    "MacOS/Linux"
+  ],
+  "outputDirectory": "/home/dev/feedback/uid66761",
+  "wslDistro": "Ubuntu-26.04",
+  "B": {
+    "success": false,
+    "side": "B",
+    "error": "推送 66761-B 连续 2 次失败：fatal: unable to access 'https://github.com/RobertaWilde/grype.git/': GnuTLS, handshake failed: The TLS connection was non-properly terminated.",
+    "attempts": 6
+  }
+}
