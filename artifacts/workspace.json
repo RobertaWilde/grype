@@ -1,0 +1,17 @@
+{
+  "root": "/home/dev/feedback/uid66761",
+  "B": "/home/dev/feedback/uid66761",
+  "sha": "13fd16965f4bf9eea734c404dd6f7c5a7f5b5cc8",
+  "wslDistro": "Ubuntu-26.04",
+  "source": {
+    "owner": "anchore",
+    "repo": "grype",
+    "sha": "13fd16965f4bf9eea734c404dd6f7c5a7f5b5cc8"
+  },
+  "fork": {
+    "owner": "RobertaWilde",
+    "repo": "grype",
+    "cloneUrl": "https://github.com/RobertaWilde/grype.git"
+  },
+  "at": "2026-12-04T00:30:24.989Z"
+}

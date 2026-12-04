@@ -31,6 +31,10 @@ func (cfg DatabaseCommand) ToCuratorConfig() installation.Config {
 		MaxAllowedBuiltAge:      cfg.DB.MaxAllowedBuiltAge,
 		UpdateCheckMaxFrequency: cfg.DB.MaxUpdateCheckFrequency,
 		Debug:                   cfg.Developer.DB.Debug,
+		// incremental delta payloads are supported by default across all curator
+		// entry points (db update, db import, scan auto-update); the
+		// `grype db update --incremental=false` flag opts out per invocation.
+		IncrementalEnabled: true,
 	}
 }
 

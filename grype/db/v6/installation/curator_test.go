@@ -832,7 +832,9 @@ func TestCurator_Update_CleansUpDownloadDirOnActivationFailure(t *testing.T) {
 
 	// Simulate the download client successfully creating this directory.
 	require.NoError(t, c.fs.MkdirAll(downloadedContentPath, 0755))
-	// Optionally, put a dummy file inside to make the cleanup more tangible.
+	// A valid database payload is required so the pre-hydration schema
+	// compatibility gate passes and the failure is reached in hydration.
+	writeTestDB(t, c.fs, downloadedContentPath)
 	require.NoError(t, afero.WriteFile(c.fs, filepath.Join(downloadedContentPath, "dummy_file.txt"), []byte("test data"), 0644))
 
 	// Mock client responses
@@ -902,6 +904,9 @@ func TestCurator_Import_URL_UsesDBRootDirForDownloadTempBaseAndCleansUp(t *testi
 		downloadedContentPath := filepath.Join(c.config.DBRootDir, "temp-imported-to-cleanup-url")
 
 		require.NoError(t, c.fs.MkdirAll(downloadedContentPath, 0755))
+		// A valid database payload lets the schema gate pass so the mocked
+		// hydration failure is the error under test.
+		writeTestDB(t, c.fs, downloadedContentPath)
 		require.NoError(t, afero.WriteFile(c.fs, filepath.Join(downloadedContentPath, "dummy.txt"), []byte("test"), 0644))
 
 		mc.On("Download", importURL, c.config.DBRootDir, mock.Anything).Return(downloadedContentPath, nil)

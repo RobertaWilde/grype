@@ -22,6 +22,7 @@ import (
 	"github.com/anchore/clio"
 	db "github.com/anchore/grype/grype/db/v6"
 	"github.com/anchore/grype/grype/db/v6/distribution"
+	dbupdate "github.com/anchore/grype/grype/db/v6/update"
 	"github.com/anchore/grype/grype/event"
 	"github.com/anchore/grype/grype/vulnerability"
 	"github.com/anchore/grype/internal/bus"
@@ -48,6 +49,23 @@ type Config struct {
 	ValidateChecksum        bool
 	MaxAllowedBuiltAge      time.Duration
 	UpdateCheckMaxFrequency time.Duration
+
+	// IncrementalEnabled allows delta payloads (delta.json + SQL change
+	// script) to be applied to the active database instead of replacing it with
+	// a full archive. When false, a delta payload is rejected.
+	IncrementalEnabled bool
+
+	// StrictConsistency makes a match-result consistency regression (pure loss
+	// of probe matches) abort the update instead of only logging a warning.
+	StrictConsistency bool
+
+	// ConsistencyVerifier, when set, is invoked after a candidate payload has
+	// passed schema validation and hydration but before the active database is
+	// replaced. It receives the active database directory and the ready-to-
+	// activate candidate directory (the merged result for incremental updates).
+	// Returning an error aborts the update and preserves the active database.
+	// A nil verifier disables the match-result consistency check.
+	ConsistencyVerifier func(currentDBDir, candidateDBDir string) (*dbupdate.ConsistencyReport, error)
 }
 
 func DefaultConfig(id clio.Identification) Config {
@@ -57,6 +75,7 @@ func DefaultConfig(id clio.Identification) Config {
 		ValidateChecksum:        true,
 		MaxAllowedBuiltAge:      time.Hour * 24 * 5, // 5 days
 		UpdateCheckMaxFrequency: 2 * time.Hour,      // 2 hours
+		IncrementalEnabled:      true,
 	}
 }
 
@@ -497,7 +516,13 @@ func (c curator) activate(dbDirPath, url string, mon monitor) error {
 	defer mon.SetCompleted()
 
 	startTime := time.Now()
-	if err := c.hydrate(dbDirPath, url, mon); err != nil {
+
+	activationDir, err := c.prepareActivationDir(dbDirPath, mon)
+	if err != nil {
+		return err
+	}
+
+	if err := c.hydrate(activationDir, url, mon); err != nil {
 		return fmt.Errorf("failed to hydrate database: %w", err)
 	}
 
@@ -505,9 +530,101 @@ func (c curator) activate(dbDirPath, url string, mon monitor) error {
 	startTime = time.Now()
 	defer func() { log.WithFields("time", time.Since(startTime)).Trace("replaced db") }()
 
+	if err := c.runConsistencyCheck(activationDir); err != nil {
+		return err
+	}
+
 	mon.Set("activating")
 
-	return c.replaceDB(dbDirPath)
+	return c.replaceDB(activationDir)
+}
+
+// prepareActivationDir turns a downloaded/extracted payload directory into the
+// directory that will be hydrated and activated. Full archive payloads pass
+// through a schema compatibility + structural gate before any migration runs.
+// Delta payloads are applied to a staged copy of the active database and the
+// resulting merged directory is returned. In every failure case the active
+// database directory is never touched.
+func (c curator) prepareActivationDir(payloadDir string, mon monitor) (string, error) {
+	if dbupdate.HasDeltaPayload(payloadDir) {
+		if !c.config.IncrementalEnabled {
+			return "", fmt.Errorf("received an incremental delta update (%s) but incremental updates are disabled; "+
+				"enable them with db.incremental-update or serve a full database archive",
+				filepath.Join(payloadDir, dbupdate.DeltaManifestFileName))
+		}
+
+		mon.Set("applying incremental update")
+		log.Info("applying incremental database update")
+
+		result, err := dbupdate.ApplyDelta(context.Background(), dbupdate.ApplyOptions{
+			CurrentDBDir: c.config.DBDirectoryPath(),
+			DeltaDir:     payloadDir,
+			StagingRoot:  c.config.DBRootDir,
+		})
+		if err != nil {
+			return "", fmt.Errorf("failed to apply incremental database update: %w", err)
+		}
+
+		log.WithFields(
+			"statements", result.Statements,
+			"from", result.Manifest.Base.String(),
+			"to", result.Manifest.Target.String(),
+		).Info("applied incremental database update")
+
+		// the delta payload has been fully consumed; remove the extracted
+		// download directory so it does not accumulate in the DB root
+		removeAllOrLog(c.fs, payloadDir)
+
+		return result.StagedDBDir, nil
+	}
+
+	mon.Set("validating database schema")
+	report, err := dbupdate.InspectFullDatabase(payloadDir)
+	if err != nil {
+		return "", fmt.Errorf("database schema compatibility check failed: %w", err)
+	}
+
+	log.WithFields(
+		"schema", report.Description.SchemaVersion.String(),
+		"decision", report.Compatibility.Decision,
+	).Info("database schema compatibility check passed")
+
+	return payloadDir, nil
+}
+
+// runConsistencyCheck invokes the optional match-result consistency verifier
+// comparing the active database with the ready-to-activate candidate. A
+// regression classified as pure result loss is fatal only when strict mode is
+// enabled; otherwise the report is logged as a warning/info signal.
+func (c curator) runConsistencyCheck(candidateDir string) error {
+	if c.config.ConsistencyVerifier == nil {
+		return nil
+	}
+
+	currentDir := c.config.DBDirectoryPath()
+	if _, err := c.fs.Stat(filepath.Join(currentDir, db.VulnerabilityDBFileName)); err != nil {
+		log.WithFields("error", err).Debug("skipping before/after match consistency check: no active database")
+		return nil
+	}
+
+	report, err := c.config.ConsistencyVerifier(currentDir, candidateDir)
+	if err != nil {
+		return fmt.Errorf("match result consistency check failed: %w", err)
+	}
+	if report == nil {
+		return nil
+	}
+
+	if report.ResultLoss {
+		log.Warn(report.String())
+		if c.config.StrictConsistency {
+			return fmt.Errorf("match consistency regression rejected the update: %s", report.String())
+		}
+	} else {
+		log.Info(report.String())
+	}
+
+	return nil
 }
 
 func (c curator) hydrate(dbDirPath, from string, mon monitor) error {
