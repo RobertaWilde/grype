@@ -33,6 +33,7 @@ type Grype struct {
 	ShowSuppressed             bool               `yaml:"show-suppressed" json:"show-suppressed" mapstructure:"show-suppressed"`
 	IncludeMatcherSuppressions bool               `yaml:"include-matcher-suppressions" json:"include-matcher-suppressions" mapstructure:"include-matcher-suppressions"` // include matches suppressed internally by matchers (distro fixed/NAK records, built-in false-positive list) in the ignored matches output, default=false
 	ByCVE                      bool               `yaml:"by-cve" json:"by-cve" mapstructure:"by-cve"`                                                                   // --by-cve, indicates if the original match vulnerability IDs should be preserved or the CVE should be used instead
+	IdentityTableFile          string             `yaml:"identity-table-file" json:"identity-table-file" mapstructure:"identity-table-file"`                            // write the package-candidate product-confidence-match table to this file; format follows .csv, .md, or .json extension
 	SortBy                     SortBy             `yaml:",inline" json:",inline" mapstructure:",squash"`
 	Name                       string             `yaml:"name" json:"name" mapstructure:"name"`
 	DefaultImagePullSource     string             `yaml:"default-image-pull-source" json:"default-image-pull-source" mapstructure:"default-image-pull-source"`
@@ -142,6 +143,11 @@ func (o *Grype) AddFlags(flags clio.FlagSet) {
 		"orient results by CVE instead of the original vulnerability ID when possible",
 	)
 
+	flags.StringVarP(&o.IdentityTableFile,
+		"identity-table-file", "",
+		"write the pre-match product identity merge table (package, candidate product, confidence, match result) to the given file; .csv, .md/.markdown, or .json selects the format",
+	)
+
 	flags.BoolVarP(&o.ShowSuppressed,
 		"show-suppressed", "",
 		"show suppressed/ignored vulnerabilities in the output (only supported with table output format)",
@@ -223,6 +229,7 @@ VEX fields apply when Grype reads VEX data:
 	descriptions.Add(&o.VexAdd, `VEX statuses to consider as ignored rules`)
 	descriptions.Add(&o.MatchUpstreamKernelHeaders, `match kernel-header packages with upstream kernel as kernel vulnerabilities`)
 	descriptions.Add(&o.IncludeMatcherSuppressions, `include matches suppressed internally by matchers (e.g. distro fixed/NAK records, the built-in false-positive list) in the ignored matches output`)
+	descriptions.Add(&o.IdentityTableFile, `write the package-candidate product-confidence-match table before matching to a file; use .csv, .md, or .json extension to select the format`)
 }
 
 func (o Grype) FailOnSeverity() *vulnerability.Severity {

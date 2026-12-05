@@ -274,6 +274,10 @@ func runGrype(ctx context.Context, app clio.Application, opts *options.Grype, us
 		errs = appendErrors(errs, err)
 	}
 
+	if err := writeIdentityTable(opts.IdentityTableFile, vulnMatcher.ProductIdentityTable()); err != nil {
+		errs = appendErrors(errs, err)
+	}
+
 	log.WithFields("time", time.Since(startTime)).Trace("wrote vulnerability report")
 
 	return errs
