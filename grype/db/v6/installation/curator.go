@@ -22,6 +22,7 @@ import (
 	"github.com/anchore/clio"
 	db "github.com/anchore/grype/grype/db/v6"
 	"github.com/anchore/grype/grype/db/v6/distribution"
+	dbupdate "github.com/anchore/grype/grype/db/v6/update"
 	"github.com/anchore/grype/grype/event"
 	"github.com/anchore/grype/grype/vulnerability"
 	"github.com/anchore/grype/internal/bus"
@@ -48,6 +49,23 @@ type Config struct {
 	ValidateChecksum        bool
 	MaxAllowedBuiltAge      time.Duration
 	UpdateCheckMaxFrequency time.Duration
+
+	// IncrementalEnabled allows delta payloads (delta.json + SQL change
+	// script) to be applied to a staged copy of the active database.
+	IncrementalEnabled bool
+
+	// StrictConsistency rejects an update when the before/after probe match
+	// set loses results without additions.
+	StrictConsistency bool
+
+	// ConsistencyVerifier compares the active database with the ready-to-
+	// activate candidate. Returning an error aborts the update without changing
+	// the active database.
+	ConsistencyVerifier func(currentDBDir, candidateDBDir string) (*dbupdate.ConsistencyReport, error)
+
+	// LockTimeout bounds how long an update waits for another process that is
+	// already updating the database. Zero uses the default.
+	LockTimeout time.Duration
 }
 
 func DefaultConfig(id clio.Identification) Config {
@@ -57,6 +75,9 @@ func DefaultConfig(id clio.Identification) Config {
 		ValidateChecksum:        true,
 		MaxAllowedBuiltAge:      time.Hour * 24 * 5, // 5 days
 		UpdateCheckMaxFrequency: 2 * time.Hour,      // 2 hours
+		IncrementalEnabled:      true,
+		StrictConsistency:       true,
+		LockTimeout:             2 * time.Minute,
 	}
 }
 
@@ -203,11 +224,42 @@ func (c curator) Status() vulnerability.ProviderStatus {
 
 // Delete removes the DB and metadata file for this specific schema.
 func (c curator) Delete() error {
-	return c.fs.RemoveAll(c.config.DBDirectoryPath())
+	return c.withUpdateLock(func() error {
+		if err := c.recoverInterruptedSwap(); err != nil {
+			return err
+		}
+		for _, path := range []string{
+			c.config.DBDirectoryPath(),
+			c.backupDirectoryPath(),
+			c.swapJournalPath(),
+			c.swapJournalPath() + ".tmp",
+			c.swapJournalPath() + ".corrupt",
+			c.rollbackPendingPath(),
+		} {
+			if err := c.fs.RemoveAll(path); err != nil {
+				return fmt.Errorf("unable to remove %s: %w", path, err)
+			}
+		}
+		return nil
+	})
 }
 
 // Update the existing DB, returning an indication if any action was taken.
 func (c curator) Update() (bool, error) {
+	var updated bool
+	err := c.withUpdateLock(func() error {
+		var err error
+		updated, err = c.updateUnlocked()
+		return err
+	})
+	return updated, err
+}
+
+func (c curator) updateUnlocked() (bool, error) {
+	if err := c.recoverInterruptedSwap(); err != nil {
+		return false, err
+	}
+
 	current, err := db.ReadDescription(c.config.DBFilePath())
 	if err != nil {
 		// we should not warn if the DB does not exist, as this is a common first-run case... but other cases we
@@ -428,6 +480,16 @@ func (c curator) setLastSuccessfulUpdateCheck() {
 
 // Import takes a DB file path, archive file path, or URL and imports it into the final DB location.
 func (c curator) Import(reference string) error {
+	return c.withUpdateLock(func() error {
+		return c.importUnlocked(reference)
+	})
+}
+
+func (c curator) importUnlocked(reference string) error {
+	if err := c.recoverInterruptedSwap(); err != nil {
+		return err
+	}
+
 	mon := newMonitor()
 	mon.Set("preparing")
 	defer mon.SetCompleted()
@@ -497,7 +559,11 @@ func (c curator) activate(dbDirPath, url string, mon monitor) error {
 	defer mon.SetCompleted()
 
 	startTime := time.Now()
-	if err := c.hydrate(dbDirPath, url, mon); err != nil {
+	activationDir, err := c.prepareActivationDir(dbDirPath, mon)
+	if err != nil {
+		return err
+	}
+	if err := c.hydrate(activationDir, url, mon); err != nil {
 		return fmt.Errorf("failed to hydrate database: %w", err)
 	}
 
@@ -505,9 +571,96 @@ func (c curator) activate(dbDirPath, url string, mon monitor) error {
 	startTime = time.Now()
 	defer func() { log.WithFields("time", time.Since(startTime)).Trace("replaced db") }()
 
+	if err := c.runConsistencyCheck(activationDir); err != nil {
+		return err
+	}
+
 	mon.Set("activating")
 
-	return c.replaceDB(dbDirPath)
+	return c.replaceDB(activationDir)
+}
+
+// prepareActivationDir turns a downloaded/extracted payload directory into the
+// directory that will be hydrated and activated. Delta payloads are applied to
+// a staged copy of the active database; full payloads are checked before any
+// migration runs. The active database is never modified here.
+func (c curator) prepareActivationDir(payloadDir string, mon monitor) (string, error) {
+	if dbupdate.HasDeltaPayload(payloadDir) {
+		if !c.config.IncrementalEnabled {
+			return "", fmt.Errorf("received an incremental delta update (%s) but incremental updates are disabled",
+				filepath.Join(payloadDir, dbupdate.DeltaManifestFileName))
+		}
+
+		mon.Set("applying incremental update")
+		log.Info("applying incremental database update")
+
+		result, err := dbupdate.ApplyDelta(context.Background(), dbupdate.ApplyOptions{
+			CurrentDBDir: c.config.DBDirectoryPath(),
+			DeltaDir:     payloadDir,
+			StagingRoot:  c.config.DBRootDir,
+		})
+		if err != nil {
+			return "", fmt.Errorf("failed to apply incremental database update: %w", err)
+		}
+
+		log.WithFields(
+			"statements", result.Statements,
+			"from", result.Manifest.Base.String(),
+			"to", result.Manifest.Target.String(),
+		).Info("applied incremental database update")
+
+		removeAllOrLog(c.fs, payloadDir)
+		return result.StagedDBDir, nil
+	}
+
+	// Let hydration report malformed/empty payloads. The schema gate is for
+	// databases that actually exist, and needs to run before AutoMigrate.
+	if _, err := c.fs.Stat(filepath.Join(payloadDir, db.VulnerabilityDBFileName)); err != nil {
+		return payloadDir, nil
+	}
+
+	mon.Set("validating database schema")
+	report, err := dbupdate.InspectFullDatabase(payloadDir)
+	if err != nil {
+		return "", fmt.Errorf("database schema compatibility check failed: %w", err)
+	}
+
+	log.WithFields(
+		"schema", report.Description.SchemaVersion.String(),
+		"decision", report.Compatibility.Decision,
+	).Info("database schema compatibility check passed")
+
+	return payloadDir, nil
+}
+
+func (c curator) runConsistencyCheck(candidateDir string) error {
+	if c.config.ConsistencyVerifier == nil {
+		return nil
+	}
+
+	currentDir := c.config.DBDirectoryPath()
+	if _, err := c.fs.Stat(filepath.Join(currentDir, db.VulnerabilityDBFileName)); err != nil {
+		log.WithFields("error", err).Debug("skipping before/after match consistency check: no active database")
+		return nil
+	}
+
+	report, err := c.config.ConsistencyVerifier(currentDir, candidateDir)
+	if err != nil {
+		return fmt.Errorf("match result consistency check failed: %w", err)
+	}
+	if report == nil {
+		return nil
+	}
+
+	if report.ResultLoss {
+		log.Warn(report.String())
+		if c.config.StrictConsistency {
+			return fmt.Errorf("match consistency regression rejected the update: %s", report.String())
+		}
+	} else {
+		log.Info(report.String())
+	}
+	return nil
 }
 
 func (c curator) hydrate(dbDirPath, from string, mon monitor) error {
@@ -531,32 +684,189 @@ func (c curator) hydrate(dbDirPath, from string, mon monitor) error {
 	return nil
 }
 
-// replaceDB swaps over to using the given path.
+// replaceDB atomically swaps over to the candidate directory while retaining
+// the previous database for rollback. A journal makes an interrupted swap
+// recoverable on the next update/rollback.
 func (c curator) replaceDB(dbDirPath string) error {
 	dbDir := c.config.DBDirectoryPath()
-	_, err := c.fs.Stat(dbDir)
-	if !os.IsNotExist(err) {
-		// remove any previous databases
-		err = c.Delete()
-		if err != nil {
-			return fmt.Errorf("failed to purge existing database: %w", err)
+	if err := c.fs.MkdirAll(filepath.Dir(dbDir), 0o700); err != nil {
+		return fmt.Errorf("unable to create db parent directory: %w", err)
+	}
+	if err := c.recoverInterruptedSwap(); err != nil {
+		return err
+	}
+
+	if _, err := c.fs.Stat(dbDir); os.IsNotExist(err) {
+		if err := c.fs.Rename(dbDirPath, dbDir); err != nil {
+			return fmt.Errorf("failed to move database directory to activate: %w", err)
+		}
+		syncDirectory(filepath.Dir(dbDir))
+		return nil
+	}
+
+	backup := c.backupDirectoryPath()
+	if err := c.fs.RemoveAll(backup); err != nil {
+		return fmt.Errorf("unable to remove previous database backup: %w", err)
+	}
+
+	journal := swapJournal{
+		Active:    dbDir,
+		Candidate: dbDirPath,
+		Backup:    backup,
+	}
+	if err := c.writeSwapJournal(journal); err != nil {
+		return err
+	}
+
+	if err := c.fs.Rename(dbDir, backup); err != nil {
+		_ = c.fs.Remove(journalPath(c.config))
+		return fmt.Errorf("failed to preserve existing database for rollback: %w", err)
+	}
+	if err := c.fs.Rename(dbDirPath, dbDir); err != nil {
+		// The old database was moved aside; put it back before returning so a
+		// failed update can never leave the installation without a database.
+		if restoreErr := c.fs.Rename(backup, dbDir); restoreErr != nil {
+			return fmt.Errorf("failed to activate database (%v) and rollback failed: %w", err, restoreErr)
+		}
+		_ = c.fs.Remove(journalPath(c.config))
+		return fmt.Errorf("failed to move database directory to activate: %w", err)
+	}
+
+	_ = c.fs.Remove(journalPath(c.config))
+	syncDirectory(filepath.Dir(dbDir))
+	log.WithFields("from", dbDirPath, "to", dbDir, "backup", backup).Debug("activated database and retained previous version")
+	return nil
+}
+
+// Rollback restores the previous database generation. The current database is
+// retained as the new rollback point only after the restored database passes
+// structural validation.
+func (c curator) Rollback() error {
+	return c.withUpdateLock(func() error {
+		return c.rollbackUnlocked()
+	})
+}
+
+func (c curator) rollbackUnlocked() error {
+	_, activeBeforeErr := c.fs.Stat(c.config.DBDirectoryPath())
+	if err := c.recoverInterruptedSwap(); err != nil {
+		return err
+	}
+	if err := c.recoverPendingRollback(); err != nil {
+		return err
+	}
+	if os.IsNotExist(activeBeforeErr) {
+		if _, err := c.fs.Stat(c.config.DBDirectoryPath()); err == nil {
+			// Recovery restored the only available generation; the rollback is
+			// already complete.
+			c.setLastSuccessfulUpdateCheck()
+			return nil
 		}
 	}
 
-	// ensure parent db directory exists
-	if err = c.fs.MkdirAll(filepath.Dir(dbDir), 0o700); err != nil {
-		return fmt.Errorf("unable to create db parent directory: %w", err)
+	dbDir := c.config.DBDirectoryPath()
+	backup := c.backupDirectoryPath()
+	pending := c.rollbackPendingPath()
+
+	if _, err := c.fs.Stat(backup); err != nil {
+		if os.IsNotExist(err) {
+			return fmt.Errorf("no previous vulnerability database is available for rollback")
+		}
+		return fmt.Errorf("unable to access previous vulnerability database: %w", err)
+	}
+	if err := c.validateRollbackCandidate(backup); err != nil {
+		return fmt.Errorf("previous vulnerability database is not usable: %w", err)
 	}
 
-	// activate the new db cache by moving the temp dir to final location
-	// the rename should be safe because the temp dir is under GRYPE_DB_CACHE_DIR
-	// and so on the same filesystem as the final location
-	err = c.fs.Rename(dbDirPath, dbDir)
-	if err != nil {
-		err = fmt.Errorf("failed to move database directory to activate: %w", err)
+	if _, err := c.fs.Stat(dbDir); err == nil {
+		if err := c.fs.RemoveAll(pending); err != nil {
+			return fmt.Errorf("unable to clear stale rollback staging directory: %w", err)
+		}
+		if err := c.fs.Rename(dbDir, pending); err != nil {
+			return fmt.Errorf("unable to stage current database before rollback: %w", err)
+		}
+		if err := c.fs.Rename(backup, dbDir); err != nil {
+			if restoreErr := c.fs.Rename(pending, dbDir); restoreErr != nil {
+				return fmt.Errorf("unable to restore previous database (%v) and current database rollback failed: %w", err, restoreErr)
+			}
+			return fmt.Errorf("unable to activate previous database: %w", err)
+		}
+		if err := c.validateRollbackCandidate(dbDir); err != nil {
+			_ = c.fs.Rename(dbDir, backup)
+			_ = c.fs.Rename(pending, dbDir)
+			return fmt.Errorf("restored database failed validation; original database was kept: %w", err)
+		}
+		if err := c.fs.Rename(pending, backup); err != nil {
+			return fmt.Errorf("rollback succeeded but the current database could not be retained for redo: %w", err)
+		}
+	} else if err := c.fs.Rename(backup, dbDir); err != nil {
+		return fmt.Errorf("unable to activate previous database: %w", err)
 	}
-	log.WithFields("from", dbDirPath, "to", dbDir, "error", err).Debug("moved database directory to activate")
-	return err
+
+	syncDirectory(filepath.Dir(dbDir))
+	// Prevent an automatic scan update from immediately re-installing the
+	// version the operator just rolled back.
+	c.setLastSuccessfulUpdateCheck()
+	log.WithFields("path", dbDir, "previous", backup).Info("rolled back vulnerability database")
+	return nil
+}
+
+func (c curator) recoverPendingRollback() error {
+	dbDir := c.config.DBDirectoryPath()
+	backup := c.backupDirectoryPath()
+	pending := c.rollbackPendingPath()
+
+	if _, err := c.fs.Stat(pending); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("unable to inspect interrupted rollback state: %w", err)
+	}
+
+	if _, err := c.fs.Stat(dbDir); err == nil {
+		if _, err := c.fs.Stat(backup); os.IsNotExist(err) {
+			if err := c.fs.Rename(pending, backup); err != nil {
+				return fmt.Errorf("unable to recover completed rollback: %w", err)
+			}
+		} else {
+			_ = c.fs.RemoveAll(pending)
+		}
+		return nil
+	}
+
+	if _, err := c.fs.Stat(backup); err == nil {
+		if err := c.fs.Rename(backup, dbDir); err != nil {
+			return fmt.Errorf("unable to recover interrupted rollback: %w", err)
+		}
+		if err := c.fs.Rename(pending, backup); err != nil {
+			return fmt.Errorf("unable to retain previous generation after rollback recovery: %w", err)
+		}
+		return nil
+	}
+	if err := c.fs.Rename(pending, dbDir); err != nil {
+		return fmt.Errorf("unable to restore database after interrupted rollback: %w", err)
+	}
+	return nil
+}
+
+func (c curator) validateRollbackCandidate(dir string) error {
+	dbFile := filepath.Join(dir, db.VulnerabilityDBFileName)
+	if _, err := c.fs.Stat(dbFile); err != nil {
+		return fmt.Errorf("database file is missing: %w", err)
+	}
+	if _, err := dbupdate.InspectFullDatabase(dir); err != nil {
+		return err
+	}
+	if im, err := db.ReadImportMetadata(c.fs, dir); err == nil && im != nil {
+		valid, actual, err := file.ValidateByHash(c.fs, dbFile, im.Digest)
+		if err != nil {
+			return fmt.Errorf("unable to validate database integrity: %w", err)
+		}
+		if !valid {
+			return fmt.Errorf("database integrity check failed: expected %s, got %s", im.Digest, actual)
+		}
+	}
+	return nil
 }
 
 // validateIntegrity checks that the disk checksum still matches the db payload

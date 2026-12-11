@@ -118,6 +118,7 @@ type Curator interface {
 	Delete() error
 	Update() (bool, error)
 	Import(dbArchivePath string) error
+	Rollback() error
 }
 
 type Config struct {

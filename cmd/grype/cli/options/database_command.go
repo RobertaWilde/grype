@@ -31,6 +31,8 @@ func (cfg DatabaseCommand) ToCuratorConfig() installation.Config {
 		MaxAllowedBuiltAge:      cfg.DB.MaxAllowedBuiltAge,
 		UpdateCheckMaxFrequency: cfg.DB.MaxUpdateCheckFrequency,
 		Debug:                   cfg.Developer.DB.Debug,
+		IncrementalEnabled:      true,
+		StrictConsistency:       true,
 	}
 }
 

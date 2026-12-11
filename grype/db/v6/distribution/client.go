@@ -17,6 +17,7 @@ import (
 
 	"github.com/anchore/clio"
 	v6 "github.com/anchore/grype/grype/db/v6"
+	dbupdate "github.com/anchore/grype/grype/db/v6/update"
 	"github.com/anchore/grype/internal/bus"
 	"github.com/anchore/grype/internal/file"
 	"github.com/anchore/grype/internal/log"
@@ -92,6 +93,15 @@ func (c client) IsUpdateAvailable(current *v6.Description) (*Archive, error) {
 		}
 		log.Warnf("unable to check for vulnerability database update")
 		log.Debugf("check for vulnerability update failed: %+v", err)
+	}
+
+	if latestDoc != nil {
+		// Fail fast on a listing whose schema this client cannot interpret.
+		// The curator repeats the authoritative check against the downloaded
+		// database before touching the active database.
+		if compat := dbupdate.CheckSchemaCompatibility(latestDoc.SchemaVersion, dbupdate.SupportedSchema); compat.Decision == dbupdate.DecisionIncompatible {
+			return nil, fmt.Errorf("%w: %s", dbupdate.ErrIncompatibleSchema, compat.Reason)
+		}
 	}
 
 	archive, message := c.isUpdateAvailable(current, latestDoc)

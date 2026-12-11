@@ -25,6 +25,7 @@ func DB(app clio.Application) *cobra.Command {
 		DBList(app),
 		DBStatus(app),
 		DBUpdate(app),
+		DBRollback(app),
 		DBSearch(app),
 		DBProviders(app),
 		DBDiff(app),
